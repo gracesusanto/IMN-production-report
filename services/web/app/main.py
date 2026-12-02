@@ -8,7 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 from dotenv import load_dotenv
 from fastapi_sqlalchemy import DBSessionMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+from datetime import datetime
+from typing import Optional
 
 from sqlalchemy.orm import aliased
 from sqlalchemy import case, func, desc, text
@@ -568,6 +570,13 @@ def seed_mock_activities(session=Sessioner):
 def backup_to_csv():
     backup.backup_to_csv()
     return True
+
+
+@app.get("/db-export")
+def export_for_new_app(since: Optional[datetime] = None, session=Sessioner):
+    """Zip of the backup CSVs for the new activity system's "Import legacy data"
+    page. since (ISO time): only activities started, stopped or changed after it."""
+    return Response(backup.export_zip(session, since), media_type="application/zip")
 
 
 @app.post("/db-import-backup")

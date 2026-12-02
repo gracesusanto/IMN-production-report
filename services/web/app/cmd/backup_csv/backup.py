@@ -1,9 +1,11 @@
 import csv
+import io
 import os
+import zipfile
 from datetime import datetime, timedelta
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm import aliased, sessionmaker
 import app.database as database
 from app.model.models import (
     Mesin,
@@ -27,23 +29,64 @@ def ensure_folder_exists():
     if not os.path.exists(backup_folder):
         os.makedirs(backup_folder)
 
+def write_rows(csvfile, records):
+    writer = csv.writer(csvfile, delimiter=";")
+    if records:
+        writer.writerow(records[0].__table__.columns.keys())  # column headers
+        for record in records:
+            # Add single quote to string columns
+            row = []
+            for column in record.__table__.columns:
+                value = getattr(record, column.name)
+                if isinstance(value, str):
+                    value = f'="{value}"'
+                row.append(value)
+            writer.writerow(row)
+
+
 def dump_table_to_csv(model, filename):
     ensure_folder_exists()
     with open(filename, 'w', newline='') as csvfile:
-        writer = csv.writer(csvfile, delimiter=";")
-        records = session.query(model).all()
-        if records:
-            writer.writerow(records[0].__table__.columns.keys())  # column headers
-            for record in records:
-                # Add single quote to string columns
-                row = []
-                for column in record.__table__.columns:
-                    value = getattr(record, column.name)
-                    if isinstance(value, str):
-                        value = f'="{value}"'
-                    row.append(value)
-                writer.writerow(row)
+        write_rows(csvfile, session.query(model).all())
         print(f"Data dumped to {filename} for {model.__name__}.")
+
+
+def export_zip(db, since=None):
+    """The backup CSVs (same format) as one zip, for the new activity system's
+    import. With since: only activities started, stopped or changed since then,
+    and their mesin log rows; the masters are small and always complete."""
+    acts = db.query(ActivityMesin)
+    logs = db.query(MesinLog)
+    if since:
+        start_log, stop_log = aliased(MesinLog), aliased(MesinLog)
+        acts = (
+            acts.join(start_log, ActivityMesin.start_time_id == start_log.id)
+            .outerjoin(stop_log, ActivityMesin.stop_time_id == stop_log.id)
+            .filter(sa.or_(
+                start_log.timestamp >= since,
+                stop_log.timestamp >= since,
+                ActivityMesin.time_created >= since,
+                ActivityMesin.time_updated >= since,
+            ))
+        )
+    acts = acts.all()
+    if since:
+        ids = {a.start_time_id for a in acts} | {a.stop_time_id for a in acts if a.stop_time_id}
+        logs = logs.filter(MesinLog.id.in_(ids)) if ids else logs.filter(sa.false())
+    tables = {
+        "Mesin": db.query(Mesin).all(),
+        "Tooling": db.query(Tooling).all(),
+        "Operator": db.query(Operator).all(),
+        "MesinLog": logs.all(),
+        "ActivityMesin": acts,
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, records in tables.items():
+            text = io.StringIO()
+            write_rows(text, records)
+            z.writestr(f"{name}.csv", text.getvalue())
+    return out.getvalue()
 
 def backup_to_csv():
     ensure_folder_exists()
